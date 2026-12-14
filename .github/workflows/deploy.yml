@@ -1,0 +1,63 @@
+name: CI and deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: dummy-token-for-smoke-test
+      POSTGRES_PASSWORD: ci-password
+      SITE_ADDRESS: ":80"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the production stack
+        run: docker compose -f deploy/docker-compose.prod.yml up -d --build --wait
+      - name: Smoke test
+        run: |
+          curl -fsS --retry 10 --retry-all-errors http://localhost/api/health
+          curl -fsS http://localhost/ | grep -q '<div id="root">'
+          docker compose -f deploy/docker-compose.prod.yml exec -T db psql -U postgres -d repoanalyzer -c 'select count(*) from repo_cache'
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -f deploy/docker-compose.prod.yml logs
+
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform -chdir=infra init -backend=false
+      - run: terraform -chdir=infra validate
+
+  deploy:
+    needs: [test, terraform]
+    # Off until the server exists: set the repository variable DEPLOY_ENABLED to true
+    if: github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency: production
+    steps:
+      - name: Set up SSH
+        env:
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Deploy this commit
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          ssh "ubuntu@$HOST" "cd /opt/repo-analyzer \
+            && git fetch origin main \
+            && git checkout --detach $GITHUB_SHA \
+            && docker compose -f deploy/docker-compose.prod.yml up -d --build --wait \
+            && curl -fsS -o /dev/null --retry 10 --retry-all-errors --resolve analyzer.ayushbuilds.dev:443:127.0.0.1 https://analyzer.ayushbuilds.dev/api/health"
